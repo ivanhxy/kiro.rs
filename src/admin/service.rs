@@ -208,6 +208,11 @@ impl AdminService {
             proxy_username: req.proxy_username,
             proxy_password: req.proxy_password,
             disabled: false, // 新添加的凭据默认启用
+            max_concurrency: None,
+            max_requests_per_minute: None,
+            cooldown_base_seconds: None,
+            auth_failure_disable_threshold: None,
+            tags: None,
         };
 
         // 调用 token_manager 添加凭据

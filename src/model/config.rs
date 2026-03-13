@@ -90,6 +90,34 @@ pub struct Config {
     #[serde(default = "default_load_balancing_mode")]
     pub load_balancing_mode: String,
 
+    /// 每个凭据的默认最大并发数
+    #[serde(default = "default_max_concurrency_per_credential")]
+    pub default_max_concurrency_per_credential: u32,
+
+    /// 每个凭据的默认每分钟最大请求数
+    #[serde(default = "default_max_requests_per_minute")]
+    pub default_max_requests_per_minute: u32,
+
+    /// 429 限流后的基础冷却秒数
+    #[serde(default = "default_cooldown_on_429_seconds")]
+    pub cooldown_on_429_seconds: u32,
+
+    /// Token 刷新失败后的基础冷却秒数
+    #[serde(default = "default_cooldown_on_refresh_failure_seconds")]
+    pub cooldown_on_refresh_failure_seconds: u32,
+
+    /// 是否启用 session stickiness
+    #[serde(default = "default_enable_session_stickiness")]
+    pub enable_session_stickiness: bool,
+
+    /// sticky session TTL 秒数
+    #[serde(default = "default_sticky_session_ttl_seconds")]
+    pub sticky_session_ttl_seconds: u32,
+
+    /// 是否允许 TooManyFailures 自动恢复
+    #[serde(default = "default_enable_auto_recovery_for_too_many_failures")]
+    pub enable_auto_recovery_for_too_many_failures: bool,
+
     /// 配置文件路径（运行时元数据，不写入 JSON）
     #[serde(skip)]
     config_path: Option<PathBuf>,
@@ -132,6 +160,34 @@ fn default_load_balancing_mode() -> String {
     "priority".to_string()
 }
 
+fn default_max_concurrency_per_credential() -> u32 {
+    1
+}
+
+fn default_max_requests_per_minute() -> u32 {
+    10
+}
+
+fn default_cooldown_on_429_seconds() -> u32 {
+    30
+}
+
+fn default_cooldown_on_refresh_failure_seconds() -> u32 {
+    60
+}
+
+fn default_enable_session_stickiness() -> bool {
+    true
+}
+
+fn default_sticky_session_ttl_seconds() -> u32 {
+    1800
+}
+
+fn default_enable_auto_recovery_for_too_many_failures() -> bool {
+    false
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -154,6 +210,14 @@ impl Default for Config {
             proxy_password: None,
             admin_api_key: None,
             load_balancing_mode: default_load_balancing_mode(),
+            default_max_concurrency_per_credential: default_max_concurrency_per_credential(),
+            default_max_requests_per_minute: default_max_requests_per_minute(),
+            cooldown_on_429_seconds: default_cooldown_on_429_seconds(),
+            cooldown_on_refresh_failure_seconds: default_cooldown_on_refresh_failure_seconds(),
+            enable_session_stickiness: default_enable_session_stickiness(),
+            sticky_session_ttl_seconds: default_sticky_session_ttl_seconds(),
+            enable_auto_recovery_for_too_many_failures:
+                default_enable_auto_recovery_for_too_many_failures(),
             config_path: None,
         }
     }

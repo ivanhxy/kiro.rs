@@ -404,6 +404,22 @@ struct CredentialEntry {
     success_count: u64,
     /// 最后一次 API 调用时间（RFC3339 格式）
     last_used_at: Option<String>,
+    /// 当前进行中的请求数
+    inflight_requests: u32,
+    /// 冷却截止时间（RFC3339 格式）
+    cooldown_until: Option<String>,
+    /// 最近一次错误时间（RFC3339 格式）
+    last_error_at: Option<String>,
+    /// 最近一次 429 时间（RFC3339 格式）
+    last_429_at: Option<String>,
+    /// 连续 429 次数
+    consecutive_429: u32,
+    /// 连续鉴权失败次数（401/403）
+    consecutive_auth_failures: u32,
+    /// 刷新失败次数
+    refresh_failure_count: u32,
+    /// 最近一次刷新时间（RFC3339 格式）
+    last_refresh_at: Option<String>,
 }
 
 /// 禁用原因
@@ -573,6 +589,14 @@ impl MultiTokenManager {
                     },
                     success_count: 0,
                     last_used_at: None,
+                    inflight_requests: 0,
+                    cooldown_until: None,
+                    last_error_at: None,
+                    last_429_at: None,
+                    consecutive_429: 0,
+                    consecutive_auth_failures: 0,
+                    refresh_failure_count: 0,
+                    last_refresh_at: None,
                 }
             })
             .collect();
@@ -660,6 +684,7 @@ impl MultiTokenManager {
     /// - `model`: 可选的模型名称，用于过滤支持该模型的凭据（如 opus 模型需要付费订阅）
     fn select_next_credential(&self, model: Option<&str>) -> Option<(u64, KiroCredentials)> {
         let entries = self.entries.lock();
+        let now = Utc::now();
 
         // 检查是否是 opus 模型
         let is_opus = model
@@ -671,6 +696,16 @@ impl MultiTokenManager {
             .iter()
             .filter(|e| {
                 if e.disabled {
+                    return false;
+                }
+                if let Some(cooldown_until) = &e.cooldown_until {
+                    if let Ok(dt) = DateTime::parse_from_rfc3339(cooldown_until) {
+                        if dt.with_timezone(&Utc) > now {
+                            return false;
+                        }
+                    }
+                }
+                if e.inflight_requests >= e.credentials.effective_max_concurrency(&self.config) {
                     return false;
                 }
                 // 如果是 opus 模型，需要检查订阅等级
@@ -690,16 +725,21 @@ impl MultiTokenManager {
 
         match mode {
             "balanced" => {
-                // Least-Used 策略：选择成功次数最少的凭据
-                // 平局时按优先级排序（数字越小优先级越高）
-                let entry = available
-                    .iter()
-                    .min_by_key(|e| (e.success_count, e.credentials.priority))?;
+                // 风险感知评分：先看实时负载，再看节流/鉴权压力，最后看优先级
+                let entry = available.iter().min_by_key(|e| {
+                    (
+                        e.inflight_requests * 100,
+                        e.consecutive_429 * 50,
+                        e.consecutive_auth_failures * 80,
+                        e.credentials.priority * 10,
+                        e.success_count as u32,
+                    )
+                })?;
 
                 Some((entry.id, entry.credentials.clone()))
             }
             _ => {
-                // priority 模式（默认）：选择优先级最高的
+                // priority 模式（默认）：选择优先级最高的可用凭据
                 let entry = available.iter().min_by_key(|e| e.credentials.priority)?;
                 Some((entry.id, entry.credentials.clone()))
             }
@@ -751,20 +791,23 @@ impl MultiTokenManager {
                     // 当前凭据不可用或 balanced 模式，根据负载均衡策略选择
                     let mut best = self.select_next_credential(model);
 
-                    // 没有可用凭据：如果是"自动禁用导致全灭"，做一次类似重启的自愈
-                    if best.is_none() {
+                    // 没有可用凭据：如果开启了自动恢复，并且是"自动禁用导致全灭"，做一次受控自愈
+                    if best.is_none() && self.config.enable_auto_recovery_for_too_many_failures {
                         let mut entries = self.entries.lock();
                         if entries.iter().any(|e| {
                             e.disabled && e.disabled_reason == Some(DisabledReason::TooManyFailures)
                         }) {
                             tracing::warn!(
-                                "所有凭据均已被自动禁用，执行自愈：重置失败计数并重新启用（等价于重启）"
+                                "所有凭据均已被自动禁用，按配置执行自愈：重置失败计数并重新启用"
                             );
                             for e in entries.iter_mut() {
                                 if e.disabled_reason == Some(DisabledReason::TooManyFailures) {
                                     e.disabled = false;
                                     e.disabled_reason = None;
                                     e.failure_count = 0;
+                                    e.consecutive_auth_failures = 0;
+                                    e.consecutive_429 = 0;
+                                    e.cooldown_until = None;
                                 }
                             }
                             drop(entries);
@@ -1085,8 +1128,14 @@ impl MultiTokenManager {
             let mut entries = self.entries.lock();
             if let Some(entry) = entries.iter_mut().find(|e| e.id == id) {
                 entry.failure_count = 0;
+                entry.consecutive_auth_failures = 0;
+                entry.consecutive_429 = 0;
+                entry.cooldown_until = None;
                 entry.success_count += 1;
                 entry.last_used_at = Some(Utc::now().to_rfc3339());
+                if entry.inflight_requests > 0 {
+                    entry.inflight_requests -= 1;
+                }
                 tracing::debug!(
                     "凭据 #{} API 调用成功（累计 {} 次）",
                     id,
@@ -1115,17 +1164,23 @@ impl MultiTokenManager {
             };
 
             entry.failure_count += 1;
+            entry.consecutive_auth_failures += 1;
+            entry.last_error_at = Some(Utc::now().to_rfc3339());
             entry.last_used_at = Some(Utc::now().to_rfc3339());
+            if entry.inflight_requests > 0 {
+                entry.inflight_requests -= 1;
+            }
             let failure_count = entry.failure_count;
+            let disable_threshold = entry.credentials.effective_auth_failure_disable_threshold();
 
             tracing::warn!(
                 "凭据 #{} API 调用失败（{}/{}）",
                 id,
                 failure_count,
-                MAX_FAILURES_PER_CREDENTIAL
+                disable_threshold
             );
 
-            if failure_count >= MAX_FAILURES_PER_CREDENTIAL {
+            if failure_count >= disable_threshold {
                 entry.disabled = true;
                 entry.disabled_reason = Some(DisabledReason::TooManyFailures);
                 tracing::error!("凭据 #{} 已连续失败 {} 次，已被禁用", id, failure_count);
@@ -1153,7 +1208,57 @@ impl MultiTokenManager {
         result
     }
 
-    /// 报告指定凭据额度已用尽
+    /// 报告指定凭据触发 429 限流
+    ///
+    /// 不直接禁用账号，而是进入短期冷却，降低继续承压概率
+    pub fn report_rate_limited(&self, id: u64) -> bool {
+        let result = {
+            let mut entries = self.entries.lock();
+            let mut current_id = self.current_id.lock();
+
+            let entry = match entries.iter_mut().find(|e| e.id == id) {
+                Some(e) => e,
+                None => return entries.iter().any(|e| !e.disabled),
+            };
+
+            let now = Utc::now();
+            entry.last_429_at = Some(now.to_rfc3339());
+            entry.last_error_at = Some(now.to_rfc3339());
+            entry.last_used_at = Some(now.to_rfc3339());
+            entry.consecutive_429 += 1;
+            if entry.inflight_requests > 0 {
+                entry.inflight_requests -= 1;
+            }
+
+            let base_seconds = entry.credentials.effective_cooldown_base_seconds(&self.config);
+            let multiplier = match entry.consecutive_429 {
+                0 | 1 => 1,
+                2 => 4,
+                _ => 10,
+            };
+            let cooldown_until = now + Duration::seconds((base_seconds * multiplier) as i64);
+            entry.cooldown_until = Some(cooldown_until.to_rfc3339());
+
+            tracing::warn!(
+                "凭据 #{} 触发 429，进入冷却直到 {}",
+                id,
+                cooldown_until.to_rfc3339()
+            );
+
+            if let Some(next) = entries
+                .iter()
+                .filter(|e| !e.disabled && e.id != id)
+                .min_by_key(|e| e.credentials.priority)
+            {
+                *current_id = next.id;
+            }
+
+            entries.iter().any(|e| !e.disabled)
+        };
+        self.save_stats_debounced();
+        result
+    }
+
     ///
     /// 用于处理 402 Payment Required 且 reason 为 `MONTHLY_REQUEST_COUNT` 的场景：
     /// - 立即禁用该凭据（不等待连续失败阈值）
@@ -1176,8 +1281,11 @@ impl MultiTokenManager {
             entry.disabled = true;
             entry.disabled_reason = Some(DisabledReason::QuotaExceeded);
             entry.last_used_at = Some(Utc::now().to_rfc3339());
+            if entry.inflight_requests > 0 {
+                entry.inflight_requests -= 1;
+            }
             // 设为阈值，便于在管理面板中直观看到该凭据已不可用
-            entry.failure_count = MAX_FAILURES_PER_CREDENTIAL;
+            entry.failure_count = entry.credentials.effective_auth_failure_disable_threshold();
 
             tracing::error!("凭据 #{} 额度已用尽（MONTHLY_REQUEST_COUNT），已被禁用", id);
 
@@ -1522,6 +1630,14 @@ impl MultiTokenManager {
                 disabled_reason: None,
                 success_count: 0,
                 last_used_at: None,
+                inflight_requests: 0,
+                cooldown_until: None,
+                last_error_at: None,
+                last_429_at: None,
+                consecutive_429: 0,
+                consecutive_auth_failures: 0,
+                refresh_failure_count: 0,
+                last_refresh_at: None,
             });
         }
 
@@ -1901,7 +2017,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_multi_token_manager_acquire_context_auto_recovers_all_disabled() {
-        let config = Config::default();
+        let mut config = Config::default();
+        config.enable_auto_recovery_for_too_many_failures = true;
         let mut cred1 = KiroCredentials::default();
         cred1.access_token = Some("t1".to_string());
         cred1.expires_at = Some((Utc::now() + Duration::hours(1)).to_rfc3339());
@@ -1922,10 +2039,37 @@ mod tests {
 
         assert_eq!(manager.available_count(), 0);
 
-        // 应触发自愈：重置失败计数并重新启用，避免必须重启进程
+        // enable_auto_recovery_for_too_many_failures=true 时应触发自愈
         let ctx = manager.acquire_context(None).await.unwrap();
         assert!(ctx.token == "t1" || ctx.token == "t2");
         assert_eq!(manager.available_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_multi_token_manager_no_auto_recovery_when_disabled() {
+        let config = Config::default(); // enable_auto_recovery_for_too_many_failures = false
+        let mut cred1 = KiroCredentials::default();
+        cred1.access_token = Some("t1".to_string());
+        cred1.expires_at = Some((Utc::now() + Duration::hours(1)).to_rfc3339());
+        let mut cred2 = KiroCredentials::default();
+        cred2.access_token = Some("t2".to_string());
+        cred2.expires_at = Some((Utc::now() + Duration::hours(1)).to_rfc3339());
+
+        let manager =
+            MultiTokenManager::new(config, vec![cred1, cred2], None, None, false).unwrap();
+
+        for _ in 0..MAX_FAILURES_PER_CREDENTIAL {
+            manager.report_failure(1);
+        }
+        for _ in 0..MAX_FAILURES_PER_CREDENTIAL {
+            manager.report_failure(2);
+        }
+
+        assert_eq!(manager.available_count(), 0);
+
+        // enable_auto_recovery_for_too_many_failures=false 时不应自愈，应返回 Err
+        let result = manager.acquire_context(None).await;
+        assert!(result.is_err(), "应返回错误，不应自愈");
     }
 
     #[test]
